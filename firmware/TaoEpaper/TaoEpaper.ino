@@ -17,15 +17,12 @@ constexpr int PANTALLA_BUSY = 8;
 constexpr int PANTALLA_RST = 9;
 constexpr int PANTALLA_CS = 11;
 
-constexpr uint32_t INTERVALO = 7 * 60 * 60;
+constexpr uint32_t INTERVALO = 60 * 60;
 constexpr int MARGEN = 9;
 constexpr int ANCHO_TEXTO = 200 - 2 * MARGEN;
 constexpr int PRIMERA_LINEA = 48;
 constexpr int ULTIMA_LINEA = 179;
 constexpr int INTERLINEADO = 21;
-
-constexpr int TINTA_TITULO = BBEP_RED;
-constexpr int TINTA_NOTAS = BBEP_YELLOW;
 
 enum Parte : uint8_t { TITULO, VERSOS, ROTULO_NOTAS, NOTAS, FIN };
 
@@ -35,6 +32,7 @@ struct Cursor {
 };
 
 enum class Gesto : uint8_t { Nada, Simple, Doble, Largo };
+enum class Refresco : uint8_t { Completo, SinInicio, Incompleto };
 
 struct Lectura {
   time_t vence;
@@ -107,6 +105,29 @@ const char *leerLinea(const char *texto, char (&linea)[64], int ancho) {
   return cursor;
 }
 
+void sombrearNota(int base) {
+  for (int y = base - 15; y < base - 15 + INTERLINEADO; y += 2) {
+    for (int x = 8 + ((y & 2) ? 2 : 0); x < 192; x += 4) {
+      epd.drawPixel(x, y, BBEP_BLACK);
+    }
+  }
+}
+
+int colorTitulo(uint8_t) {
+  return BBEP_RED;
+}
+
+void dibujarConContorno(const char *texto, int x, int y, int color) {
+  epd.setTextColor(BBEP_BLACK);
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      epd.drawString(texto, x + dx, y + dy);
+    }
+  }
+  epd.setTextColor(color);
+  epd.drawString(texto, x, y);
+}
+
 Cursor dibujarPagina(unsigned indice, unsigned pagina, Cursor cursor) {
   const Poem &poema = POEMS[indice];
   epd.fillScreen(BBEP_WHITE);
@@ -130,8 +151,7 @@ Cursor dibujarPagina(unsigned indice, unsigned pagina, Cursor cursor) {
   while (cursor.parte != FIN && y <= ULTIMA_LINEA) {
     if (cursor.parte == ROTULO_NOTAS) {
       if (y + INTERLINEADO > ULTIMA_LINEA) break;
-      epd.fillRect(8, y - 15, 184, INTERLINEADO, BBEP_BLACK);
-      epd.setTextColor(TINTA_NOTAS);
+      sombrearNota(y);
       epd.drawString("NOTAS", MARGEN + 5, y);
       y += INTERLINEADO;
       cursor.parte = NOTAS;
@@ -150,10 +170,18 @@ Cursor dibujarPagina(unsigned indice, unsigned pagina, Cursor cursor) {
     const char *resto = leerLinea(texto, linea, ANCHO_TEXTO - sangria - margenNota);
 
     if (linea[0] || y != PRIMERA_LINEA) {
-      if (parte == NOTAS) epd.fillRect(8, y - 15, 184, INTERLINEADO, BBEP_BLACK);
-      epd.setTextColor(parte == TITULO ? TINTA_TITULO :
-                       parte == NOTAS ? TINTA_NOTAS : BBEP_BLACK);
-      if (linea[0]) epd.drawString(linea, MARGEN + sangria, y);
+      if (parte == NOTAS) sombrearNota(y);
+      if (linea[0]) {
+        const int x = MARGEN + sangria;
+        const int tinta = parte == TITULO ? colorTitulo(poema.number) : BBEP_BLACK;
+        if (tinta == BBEP_YELLOW || tinta == BBEP_WHITE) {
+          dibujarConContorno(linea, x, y, tinta);
+        } else {
+          epd.setTextColor(tinta);
+          epd.drawString(linea, x, y);
+        }
+        epd.setTextColor(BBEP_BLACK);
+      }
       y += INTERLINEADO;
     }
 
@@ -214,71 +242,177 @@ void dibujarPortada() {
   epd.drawString(titulo, izquierda, 132);
 }
 
-Gesto leerGesto() {
-  const uint32_t inicio = millis();
-  while (millis() - inicio < 1000) {
-    if (digitalRead(PWR) == HIGH) {
-      delay(20);
-      if (digitalRead(PWR) == HIGH) {
-        const uint32_t suelto = millis();
-        while (millis() - suelto < 400) {
-          if (digitalRead(PWR) == LOW) {
-            delay(20);
-            if (digitalRead(PWR) == LOW) return Gesto::Doble;
-          }
-          delay(5);
-        }
-        return Gesto::Simple;
-      }
+class PulsadorPwr {
+ public:
+  void iniciar(bool despertado) {
+    pendiente = Gesto::Nada;
+    candidato = digitalRead(PWR) == LOW;
+    pulsado = despertado || candidato;
+    fase = despertado ? Fase::Pulsado : (pulsado ? Fase::Consumido : Fase::Libre);
+    desdeFase = desdeCandidato = millis();
+  }
+
+  void actualizar() {
+    const uint32_t ahora = millis();
+    const bool nivelBajo = digitalRead(PWR) == LOW;
+    if (nivelBajo != candidato) {
+      candidato = nivelBajo;
+      desdeCandidato = ahora;
     }
+
+    if (fase == Fase::EsperaDoble && ahora - desdeFase >= 400 &&
+        (!candidato || desdeCandidato - desdeFase >= 400)) {
+      guardar(Gesto::Simple);
+      fase = Fase::Libre;
+    }
+
+    if (pulsado != candidato && ahora - desdeCandidato >= 20) {
+      pulsado = candidato;
+      if (pulsado && fase == Fase::EsperaDoble) {
+        guardar(Gesto::Doble);
+        fase = Fase::Consumido;
+      } else if (pulsado) {
+        fase = Fase::Pulsado;
+      } else {
+        fase = fase == Fase::Pulsado ? Fase::EsperaDoble : Fase::Libre;
+      }
+      desdeFase = ahora;
+    }
+
+    if (fase == Fase::Pulsado && candidato && ahora - desdeFase >= 1000) {
+      guardar(Gesto::Largo);
+      fase = Fase::Consumido;
+    }
+  }
+
+  Gesto tomar() {
+    actualizar();
+    while (pendiente == Gesto::Nada &&
+           (fase == Fase::Pulsado || fase == Fase::EsperaDoble ||
+            (fase == Fase::Libre && candidato))) {
+      delay(5);
+      actualizar();
+    }
+    const Gesto gesto = pendiente;
+    pendiente = Gesto::Nada;
+    return gesto;
+  }
+
+ private:
+  enum class Fase : uint8_t { Libre, Pulsado, EsperaDoble, Consumido };
+  Fase fase = Fase::Libre;
+  Gesto pendiente = Gesto::Nada;
+  bool candidato = false;
+  bool pulsado = false;
+  uint32_t desdeCandidato = 0;
+  uint32_t desdeFase = 0;
+
+  void guardar(Gesto gesto) {
+    if (pendiente == Gesto::Nada || gesto != Gesto::Simple) pendiente = gesto;
+  }
+};
+
+PulsadorPwr boton;
+
+void pausarConPwr(uint32_t tiempo) {
+  const uint32_t inicio = millis();
+  while (millis() - inicio < tiempo) {
+    boton.actualizar();
     delay(5);
   }
-  return digitalRead(PWR) == LOW ? Gesto::Largo : Gesto::Nada;
 }
 
-bool refrescarPantalla() {
-  if (epd.writePlane() != BBEP_SUCCESS) return false;
+bool esperarBusy(int nivel, uint32_t limite) {
+  const uint32_t inicio = millis();
+  while (digitalRead(PANTALLA_BUSY) != nivel && millis() - inicio < limite) {
+    boton.actualizar();
+    delay(5);
+  }
+  return digitalRead(PANTALLA_BUSY) == nivel;
+}
+
+Refresco refrescarPantalla() {
+  if (digitalRead(PANTALLA_BUSY) != HIGH ||
+      epd.writePlane() != BBEP_SUCCESS) return Refresco::SinInicio;
   epd.writeCmd2(UC8151_DRF, 0x00);
 
-  const uint32_t inicio = millis();
-  while (digitalRead(PANTALLA_BUSY) == HIGH && millis() - inicio < 500) {
-    delay(1);
-  }
-  if (digitalRead(PANTALLA_BUSY) == HIGH) return false;
-
-  while (digitalRead(PANTALLA_BUSY) == LOW && millis() - inicio < 35000) {
-    delay(20);
-  }
-  return digitalRead(PANTALLA_BUSY) == HIGH;
+  if (!esperarBusy(LOW, 3000)) return Refresco::SinInicio;
+  return esperarBusy(HIGH, 45000) ? Refresco::Completo : Refresco::Incompleto;
 }
 
-bool mostrarPantalla(bool portada, unsigned poema, unsigned pagina,
-                     Cursor desde, Cursor &siguiente) {
-  if (epd.setPanelType(EP154YR_200x200) != BBEP_SUCCESS ||
-      epd.allocBuffer() != BBEP_SUCCESS) return false;
-
+Refresco mostrarUnaVez() {
   pinMode(PANTALLA_CS, OUTPUT);
   digitalWrite(PANTALLA_CS, HIGH);
   pinMode(PANTALLA_RST, OUTPUT);
   digitalWrite(PANTALLA_RST, HIGH);
   pinMode(PANTALLA_PWR, OUTPUT);
   digitalWrite(PANTALLA_PWR, LOW);
-  delay(200);
+  pausarConPwr(200);
   digitalWrite(PANTALLA_RST, LOW);
   delay(2);
   digitalWrite(PANTALLA_RST, HIGH);
-  delay(200);
+  pausarConPwr(200);
   epd.initIO(10, -1, PANTALLA_BUSY, PANTALLA_CS, 13, 12, 2000000);
 
-  if (portada) dibujarPortada();
-  else siguiente = dibujarPagina(poema, pagina, desde);
-  const bool ok = digitalRead(PANTALLA_BUSY) == HIGH && refrescarPantalla();
-
+  const Refresco resultado = refrescarPantalla();
   if (digitalRead(PANTALLA_BUSY) == HIGH) epd.sleep(DEEP_SLEEP);
   SPI.end();
   for (int pin : {8, 9, 10, 11, 12, 13}) pinMode(pin, INPUT);
   gpio_set_level(PANTALLA_PWR, 1);
-  return ok;
+  return resultado;
+}
+
+bool mostrarPantalla(bool portada, unsigned poema, unsigned pagina,
+                     Cursor desde, Cursor &siguiente) {
+  if (!epd.getBuffer() &&
+      (epd.setPanelType(EP154YR_200x200) != BBEP_SUCCESS ||
+       epd.allocBuffer() != BBEP_SUCCESS)) return false;
+
+  if (portada) dibujarPortada();
+  else siguiente = dibujarPagina(poema, pagina, desde);
+
+  Refresco resultado = mostrarUnaVez();
+  if (resultado == Refresco::SinInicio) {
+    pausarConPwr(250);
+    resultado = mostrarUnaVez();
+  }
+  return resultado == Refresco::Completo;
+}
+
+bool procesarLectura(Gesto gesto) {
+  const bool primero = lectura.pagina == 0;
+  const bool nuevo = primero || gesto == Gesto::Doble || time(nullptr) >= lectura.vence;
+  const bool abrirPortada = !nuevo && gesto == Gesto::Largo && !lectura.portada;
+  if (!nuevo && gesto != Gesto::Simple && !abrirPortada) return true;
+
+  unsigned poema = lectura.poema;
+  if (nuevo && !primero) {
+    const unsigned otro = esp_random() % (POEM_COUNT - 1);
+    poema = otro + (otro >= poema);
+  }
+
+  unsigned pagina = 1;
+  Cursor desde{0, TITULO};
+  if (!nuevo && lectura.portada) {
+    pagina = lectura.pagina;
+    desde = lectura.actual;
+  } else if (!nuevo && lectura.siguiente.parte != FIN) {
+    pagina = lectura.pagina + 1;
+    desde = lectura.siguiente;
+  }
+
+  Cursor siguiente{};
+  if (!mostrarPantalla(abrirPortada, poema, pagina, desde, siguiente)) return false;
+
+  lectura.portada = abrirPortada;
+  if (!abrirPortada) {
+    lectura.poema = poema;
+    lectura.pagina = pagina;
+    lectura.actual = desde;
+    lectura.siguiente = siguiente;
+    if (nuevo) lectura.vence = time(nullptr) + INTERVALO;
+  }
+  return true;
 }
 
 void setup() {
@@ -293,43 +427,11 @@ void setup() {
 
   const bool pulsado = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1 &&
                       !lectura.despertarAlSoltar;
-  const Gesto gesto = pulsado ? leerGesto() : Gesto::Nada;
-  const bool primero = lectura.pagina == 0;
-  const bool nuevo = primero || gesto == Gesto::Doble || time(nullptr) >= lectura.vence;
-  const bool abrirPortada = !nuevo && gesto == Gesto::Largo && !lectura.portada;
+  boton.iniciar(pulsado);
 
-  bool fallo = false;
-  if (nuevo || gesto == Gesto::Simple || abrirPortada) {
-    unsigned poema = lectura.poema;
-    if (!primero && gesto == Gesto::Doble) {
-      const unsigned otro = esp_random() % (POEM_COUNT - 1);
-      poema = otro + (otro >= poema);
-    } else if (!primero && nuevo) {
-      poema = (poema + 1) % POEM_COUNT;
-    }
-
-    unsigned pagina = 1;
-    Cursor desde{0, TITULO};
-    if (!nuevo && lectura.portada) {
-      pagina = lectura.pagina;
-      desde = lectura.actual;
-    } else if (!nuevo && lectura.siguiente.parte != FIN) {
-      pagina = lectura.pagina + 1;
-      desde = lectura.siguiente;
-    }
-
-    Cursor siguiente{};
-    fallo = !mostrarPantalla(abrirPortada, poema, pagina, desde, siguiente);
-    if (!fallo) {
-      lectura.portada = abrirPortada;
-      if (!abrirPortada) {
-        lectura.poema = poema;
-        lectura.pagina = pagina;
-        lectura.actual = desde;
-        lectura.siguiente = siguiente;
-        if (nuevo) lectura.vence = time(nullptr) + INTERVALO;
-      }
-    }
+  bool ok = procesarLectura(boton.tomar());
+  for (Gesto pendiente = boton.tomar(); pendiente != Gesto::Nada; pendiente = boton.tomar()) {
+    ok = procesarLectura(pendiente);
   }
 
   rtc_gpio_hold_en(BATERIA_PWR);
@@ -340,7 +442,7 @@ void setup() {
       lectura.despertarAlSoltar ? ESP_EXT1_WAKEUP_ANY_HIGH : ESP_EXT1_WAKEUP_ANY_LOW);
 
   const time_t restante = lectura.vence - time(nullptr);
-  const uint64_t dormir = restante > 0 ? restante : (fallo ? 60 : 1);
+  const uint64_t dormir = restante > 0 ? restante : (ok ? 1 : 60);
   esp_sleep_enable_timer_wakeup(1000000ULL * dormir);
   esp_deep_sleep_start();
 }
